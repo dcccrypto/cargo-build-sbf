@@ -1,0 +1,36 @@
+name: verify-child-script
+on:
+  push:
+    branches: [ci/verify-test-sbf-child]
+permissions:
+  contents: read
+env:
+  BASE: 79f2011fa07c47c0776905aa7624761341b736d6
+  FIX: d96d944a8bc702cf3a1acf8b6206d9caabc503c8
+jobs:
+  child:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.BASE }}
+      - name: Failing test with the child script flag, base and repair
+        env:
+          CARGO_BUILD_SBF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          crate="$PWD/cargo-build-sbf/tests/crates/noop"
+          cp "$crate/src/lib.rs" "$RUNNER_TEMP/lib.rs.orig"
+          for d in BASE FIX; do
+            git checkout -qf "${!d}"
+            ./cargo build -p cargo-build-sbf
+            printf '\n#[cfg(test)]\nmod probe {\n    #[test]\n    fn probe_fails() {\n        assert_eq!(1, 2, "PROBE-ASSERT");\n    }\n}\n' >> "$crate/src/lib.rs"
+            rm -f cargo-build-sbf-child-script-*
+            code=0
+            PATH="$PWD/target/debug:$PATH" target/debug/cargo-test-sbf --manifest-path "$crate/Cargo.toml" --generate-child-script-on-failure >out.txt 2>err.txt || code=$?
+            echo "CHILD [$d] exit=$code stdout_bytes=$(wc -c < out.txt)"
+            grep -a 'rerun the failed' err.txt | sed "s/^/CHILD [$d] /"
+            for f in cargo-build-sbf-child-script-*; do echo "CHILD [$d] file=$f last=$(tail -1 "$f")"; done
+            rm -f cargo-build-sbf-child-script-*
+            git checkout -qf -- "$crate/src/lib.rs"
+          done
