@@ -1,0 +1,167 @@
+name: verify
+on:
+  push:
+    branches: [ci/verify-test-sbf]
+permissions:
+  contents: read
+env:
+  BASE: 79f2011fa07c47c0776905aa7624761341b736d6
+  FIX: 106d03ab96afa4f6d08e8d00492e032f24934ca8
+jobs:
+  fault:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.BASE }}
+      - name: Build base and repaired tools
+        run: |
+          ./cargo build -p cargo-build-sbf
+          mkdir -p "$RUNNER_TEMP/base" "$RUNNER_TEMP/fix"
+          cp target/debug/cargo-build-sbf* target/debug/cargo-test-sbf* "$RUNNER_TEMP/base/"
+          git checkout -q $FIX
+          ./cargo build -p cargo-build-sbf
+          cp target/debug/cargo-build-sbf* target/debug/cargo-test-sbf* "$RUNNER_TEMP/fix/"
+          git checkout -q $BASE
+      - name: Published releases
+        if: runner.os != 'Windows'
+        run: |
+          for v in 4.1.0 4.6.0; do
+            cargo install cargo-build-sbf --version $v --locked --root "$RUNNER_TEMP/p$v"
+          done
+      - name: Release before the move (4.0.0)
+        if: runner.os == 'Linux'
+        run: |
+          cargo install cargo-build-sbf --version 4.0.0 --locked --root "$RUNNER_TEMP/p4.0.0"
+          cargo install cargo-test-sbf --version 4.0.0 --locked --root "$RUNNER_TEMP/p4.0.0"
+      - name: Probe crate with one passing and one failing test
+        env:
+          CARGO_BUILD_SBF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          crate="$PWD/cargo-build-sbf/tests/crates/noop"
+          cat >> "$crate/src/lib.rs" <<'RS'
+
+          #[cfg(test)]
+          mod probe {
+              #[test]
+              fn probe_passes() {
+                  println!("PROBE-PRINTLN");
+              }
+              #[test]
+              fn probe_fails() {
+                  assert_eq!(1, 2, "PROBE-ASSERT");
+              }
+          }
+          RS
+          report() {
+            dir=$1; label=$2; shift 2
+            echo "################ $label :: cargo-test-sbf $*"
+            set +e
+            "$dir/cargo-test-sbf" --manifest-path "$crate/Cargo.toml" "$@" >out.txt 2>err.txt
+            code=$?
+            set -e
+            echo "exit=$code stdout_bytes=$(wc -c < out.txt)"
+            echo "---- stdout"; cat out.txt
+            echo "---- stderr"; cat err.txt
+            for m in probe_passes probe_fails PROBE-ASSERT PROBE-PRINTLN 'test result' 'test failed, to rerun'; do
+              echo "SUMMARY [$label $*] '$m' stdout=$(grep -c "$m" out.txt || true) stderr=$(grep -c "$m" err.txt || true)"
+            done
+          }
+          dirs="base fix"
+          [ -d "$RUNNER_TEMP/p4.1.0" ] && dirs="$dirs p4.1.0/bin p4.6.0/bin"
+          [ -d "$RUNNER_TEMP/p4.0.0" ] && dirs="$dirs p4.0.0/bin"
+          for d in $dirs; do
+            report "$RUNNER_TEMP/$d" "$d"
+            report "$RUNNER_TEMP/$d" "$d" -- --nocapture
+          done
+          for d in base fix; do
+            echo "################ $d :: build step alone"
+            "$RUNNER_TEMP/$d/cargo-build-sbf" --manifest-path "$crate/Cargo.toml" >out.txt 2>err.txt
+            echo "BUILDONLY [$d] stdout_bytes=$(wc -c < out.txt) stderr_bytes=$(wc -c < err.txt)"
+            cat out.txt
+            echo "################ $d :: child script on failure"
+            "$RUNNER_TEMP/$d/cargo-test-sbf" --manifest-path "$crate/Cargo.toml" --generate-child-script-on-failure >out.txt 2>err.txt || echo "CHILD [$d] exit=$?"
+            grep -a 'rerun the failed' err.txt || true
+            ls cargo-build-sbf-child-script-* "$crate"/cargo-build-sbf-child-script-* 2>/dev/null | sed "s/^/CHILD [$d] /"
+            rm -f cargo-build-sbf-child-script-* "$crate"/cargo-build-sbf-child-script-*
+          done
+
+  red_green:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ env.BASE }}
+      - name: New test on the untouched base must fail
+        env:
+          CARGO_BUILD_SBF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git checkout $FIX -- cargo-build-sbf/tests/crates.rs
+          git status --short
+          set +e
+          ./cargo test -p cargo-build-sbf --test crates test_cargo_test_sbf_prints_test_output > red.txt 2>&1
+          code=$?
+          set -e
+          cat red.txt
+          test $code -ne 0
+          grep -a 'test_cargo_test_sbf_prints_test_output \.\.\. FAILED' red.txt
+      - name: Same test with the repair must pass
+        env:
+          CARGO_BUILD_SBF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git checkout -qf $FIX
+          ./cargo test -p cargo-build-sbf --test crates test_cargo_test_sbf_prints_test_output 2>&1 | tee green.txt
+          grep -a 'test_cargo_test_sbf_prints_test_output \.\.\. ok' green.txt
+
+  house:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+        which: [fix, base]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source files
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.which == 'fix' && env.FIX || env.BASE }}
+      - name: Configure nightly rust
+        run: ./scripts/set-up-nightly-ci.sh
+      - name: Cargo fmt
+        run: ./cargo nightly fmt --all --check
+      - name: Cargo clippy
+        run: |
+          ./cargo nightly clippy --workspace --all-targets -- \
+          --deny=warnings \
+          --deny=clippy::default_trait_access \
+          --deny=clippy::arithmetic_side_effects \
+          --deny=clippy::manual_let_else --deny=clippy::uninlined-format-args \
+          --deny=clippy::used_underscore_binding
+      - name: Cargo test
+        run: ./cargo test --workspace
+        env:
+          CARGO_BUILD_SBF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check MSRV
+        run: |
+          rust_version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cargo-build-sbf") | .rust_version')
+          rustup toolchain install "$rust_version" --profile minimal
+          cargo +"$rust_version" check --locked -p cargo-build-sbf
