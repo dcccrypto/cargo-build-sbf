@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   BASE: 79f2011fa07c47c0776905aa7624761341b736d6
-  FIX: 106d03ab96afa4f6d08e8d00492e032f24934ca8
+  FIX: d96d944a8bc702cf3a1acf8b6206d9caabc503c8
 jobs:
   fault:
     strategy:
@@ -65,7 +65,7 @@ jobs:
             dir=$1; label=$2; shift 2
             echo "################ $label :: cargo-test-sbf $*"
             set +e
-            "$dir/cargo-test-sbf" --manifest-path "$crate/Cargo.toml" "$@" >out.txt 2>err.txt
+            PATH="$dir:$PATH" "$dir/cargo-test-sbf" --manifest-path "$crate/Cargo.toml" "$@" >out.txt 2>err.txt
             code=$?
             set -e
             echo "exit=$code stdout_bytes=$(wc -c < out.txt)"
@@ -88,7 +88,7 @@ jobs:
             echo "BUILDONLY [$d] stdout_bytes=$(wc -c < out.txt) stderr_bytes=$(wc -c < err.txt)"
             cat out.txt
             echo "################ $d :: child script on failure"
-            "$RUNNER_TEMP/$d/cargo-test-sbf" --manifest-path "$crate/Cargo.toml" --generate-child-script-on-failure >out.txt 2>err.txt || echo "CHILD [$d] exit=$?"
+            PATH="$RUNNER_TEMP/$d:$PATH" "$RUNNER_TEMP/$d/cargo-test-sbf" --manifest-path "$crate/Cargo.toml" --generate-child-script-on-failure >out.txt 2>err.txt || echo "CHILD [$d] exit=$?"
             grep -a 'rerun the failed' err.txt || true
             ls cargo-build-sbf-child-script-* "$crate"/cargo-build-sbf-child-script-* 2>/dev/null | sed "s/^/CHILD [$d] /"
             rm -f cargo-build-sbf-child-script-* "$crate"/cargo-build-sbf-child-script-*
@@ -121,6 +121,8 @@ jobs:
           cat red.txt
           test $code -ne 0
           grep -a 'test_cargo_test_sbf_prints_test_output \.\.\. FAILED' red.txt
+          grep -a 'var.contains(test result: ok)' red.txt
+          ! grep -a 'Failed to execute' red.txt
       - name: Same test with the repair must pass
         env:
           CARGO_BUILD_SBF_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -134,7 +136,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-        which: [fix, base]
+        which: [fix]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
